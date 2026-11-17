@@ -5,6 +5,7 @@ interface SalSession {
 	val sessionId: String
 
 	@Throws(
+		SharingViolation::class,
 		InternalSystemError::class,
 		NoService::class,
 	)

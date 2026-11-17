@@ -12,6 +12,7 @@ import org.openecard.sc.iface.NoService
 import org.openecard.sc.iface.NoSmartcard
 import org.openecard.sc.iface.PreferredCardProtocol
 import org.openecard.sc.iface.ShareMode
+import org.openecard.sc.iface.SharingViolation
 import org.openecard.sc.iface.SmartcardException
 import org.openecard.sc.iface.Terminal
 import org.openecard.sc.iface.TerminalStateType
@@ -23,6 +24,8 @@ import platform.CoreNFC.NFCTagReaderSession
 import platform.CoreNFC.NFCTagReaderSessionDelegateProtocol
 import platform.Foundation.NSError
 import platform.darwin.NSObject
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 private val logger = KotlinLogging.logger { }
 
@@ -175,22 +178,38 @@ class IosTerminal(
 	val iosNfcAlertMessages = IosNfcAlertMessages
 	internal var currentSession: IosNfcTagReaderSession? = null
 
+	@OptIn(ExperimentalAtomicApi::class)
+	private val entryLock = AtomicBoolean(false)
+
+	@OptIn(ExperimentalAtomicApi::class)
+	private val exitLock = AtomicBoolean(false)
+
+	@OptIn(ExperimentalAtomicApi::class)
 	fun activate() {
-		if (currentSession == null) {
-			logger.debug { "Activating session." }
+		val oldValue = entryLock.compareAndExchange(expectedValue = false, newValue = true)
+		if (!oldValue) {
+			logger.debug { "Activating session" }
 			currentSession = IosNfcTagReaderSession(this).apply { activate() }
+			exitLock.store(true)
 		} else {
-			logger.warn { "Session already active." }
+			logger.warn { "Session already active" }
+			throw SharingViolation("Session already active")
 		}
 	}
 
+	@OptIn(ExperimentalAtomicApi::class)
 	fun deActivate() {
-		if (currentSession != null) {
-			logger.debug { "Deactivating session." }
-			currentSession?.setAlertMessage(IosNfcAlertMessages.nfcCompletionMessage)
-			currentSession?.deActivate()
+		val oldValue = exitLock.compareAndExchange(expectedValue = true, newValue = false)
+		if (oldValue) {
+			val s = checkNotNull(currentSession)
+			logger.debug { "Deactivating session" }
+			s.setAlertMessage(IosNfcAlertMessages.nfcCompletionMessage)
+			s.deActivate()
+			currentSession = null
+			// correct lock value
+			entryLock.store(false)
 		} else {
-			logger.warn { "No session to deactivate." }
+			logger.warn { "No session to deactivate" }
 		}
 	}
 

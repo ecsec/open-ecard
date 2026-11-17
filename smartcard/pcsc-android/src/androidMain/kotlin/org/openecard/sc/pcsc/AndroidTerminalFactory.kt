@@ -1,4 +1,5 @@
 package org.openecard.sc.pcsc
+
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -7,10 +8,13 @@ import android.nfc.NfcManager
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.awaitCancellation
 import org.openecard.sc.iface.ReaderUnavailable
+import org.openecard.sc.iface.SharingViolation
 import org.openecard.sc.iface.SmartCardStackMissing
 import org.openecard.sc.iface.Terminal
 import org.openecard.sc.iface.TerminalFactory
 import org.openecard.sc.iface.Terminals
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 private val log = KotlinLogging.logger {}
 
@@ -72,21 +76,41 @@ class AndroidTerminals internal constructor(
 		)
 	}
 
+	@OptIn(ExperimentalAtomicApi::class)
+	private val entryLock = AtomicBoolean(false)
+
+	@OptIn(ExperimentalAtomicApi::class)
+	private val exitLock = AtomicBoolean(false)
+
 	override val supportsControlCommand = false
 
 	override var isEstablished = false
 
+	@OptIn(ExperimentalAtomicApi::class)
 	override fun establishContext() {
-		if (!isEstablished) {
+		val oldValue = entryLock.compareAndExchange(expectedValue = false, newValue = true)
+		if (!oldValue) {
+			log.debug { "Activating session" }
 			androidTerminal.terminalOn()
 			isEstablished = true
+			exitLock.store(true)
+		} else {
+			log.warn { "Session already active" }
+			throw SharingViolation("Session already active")
 		}
 	}
 
+	@OptIn(ExperimentalAtomicApi::class)
 	override fun releaseContext() {
-		if (isEstablished) {
+		val oldValue = exitLock.compareAndExchange(expectedValue = true, newValue = false)
+		if (oldValue) {
+			log.debug { "Deactivating session" }
 			androidTerminal.terminalOff()
 			isEstablished = false
+			// correct lock value
+			entryLock.store(false)
+		} else {
+			log.warn { "No session to deactivate" }
 		}
 	}
 

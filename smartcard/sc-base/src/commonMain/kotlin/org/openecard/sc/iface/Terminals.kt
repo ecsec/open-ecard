@@ -12,6 +12,7 @@ interface Terminals {
 		InvalidParameter::class,
 		InvalidValue::class,
 		NoMemory::class,
+		SharingViolation::class,
 		NoService::class,
 		CommError::class,
 		InternalSystemError::class,

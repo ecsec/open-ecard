@@ -1,10 +1,12 @@
 package org.openecard.sc.pcsc
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.nfc.NfcAdapter
 import android.nfc.NfcManager
+import android.os.Bundle
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.awaitCancellation
 import org.openecard.sc.iface.ReaderUnavailable
@@ -18,6 +20,47 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 private val log = KotlinLogging.logger {}
 
+private val instancePerActivity =
+	mutableMapOf<Activity, AndroidTerminalFactory>()
+
+@OptIn(ExperimentalAtomicApi::class)
+private val registerDestroyLock = AtomicBoolean(false)
+private val DestroyListener =
+	object : Application.ActivityLifecycleCallbacks {
+		override fun onActivityCreated(
+			p0: Activity,
+			p1: Bundle?,
+		) = Unit
+
+		override fun onActivityDestroyed(p0: Activity) {
+			val obsoleteFactory =
+				synchronized(instancePerActivity) {
+					instancePerActivity.remove(p0)
+				}
+			log.debug { "Destroying terminal context and factory: $obsoleteFactory for activity: $p0" }
+			obsoleteFactory?.terminals?.releaseContext()
+		}
+
+		override fun onActivityPaused(p0: Activity) = Unit
+
+		override fun onActivityResumed(p0: Activity) = Unit
+
+		override fun onActivitySaveInstanceState(
+			p0: Activity,
+			p1: Bundle,
+		) = Unit
+
+		override fun onActivityStarted(p0: Activity) = Unit
+
+		override fun onActivityStopped(p0: Activity) = Unit
+	}
+
+@OptIn(ExperimentalAtomicApi::class)
+private val contextEntryLock = AtomicBoolean(false)
+
+@OptIn(ExperimentalAtomicApi::class)
+private val contextExitLock = AtomicBoolean(false)
+
 class AndroidTerminalFactory internal constructor(
 	val androidActivity: Activity,
 ) : TerminalFactory {
@@ -25,10 +68,26 @@ class AndroidTerminalFactory internal constructor(
 		get() = "AndroidNFC"
 
 	companion object {
-		fun instance(androidActivity: Activity) = AndroidTerminalFactory(androidActivity)
+		val Activity.terminalFactory
+			get() = instance(this)
+
+		@OptIn(ExperimentalAtomicApi::class)
+		fun instance(androidActivity: Activity) =
+			synchronized(instancePerActivity) {
+				// register a cleanuplistener for destroyed activities
+				if (registerDestroyLock.compareAndSet(expectedValue = false, newValue = true)) {
+					androidActivity.application.registerActivityLifecycleCallbacks(DestroyListener)
+				}
+				instancePerActivity
+					.getOrPut(androidActivity) {
+						AndroidTerminalFactory(androidActivity).also {
+							log.debug { "Created terminal factory: $it for activity: $androidActivity" }
+						}
+					}
+			}
 	}
 
-	private var terminals: AndroidTerminals? = null
+	internal var terminals: AndroidTerminals? = null
 
 	val nfcAdapter: NfcAdapter? by lazy {
 		(androidActivity.getSystemService(Context.NFC_SERVICE) as NfcManager).defaultAdapter
@@ -51,7 +110,7 @@ class AndroidTerminalFactory internal constructor(
 			}
 
 			else -> {
-				AndroidTerminals(this, androidActivity, nfcAdapter).also {
+				terminals ?: AndroidTerminals(this, androidActivity, nfcAdapter).also {
 					terminals = it
 				}
 			}
@@ -61,6 +120,8 @@ class AndroidTerminalFactory internal constructor(
 		terminals?.androidTerminal?.tagIntentHandler(it)
 	}
 }
+
+private var contextOwner: Any? = null
 
 class AndroidTerminals internal constructor(
 	override val factory: AndroidTerminalFactory,
@@ -75,12 +136,7 @@ class AndroidTerminals internal constructor(
 			nfcAdapter,
 		)
 	}
-
-	@OptIn(ExperimentalAtomicApi::class)
-	private val entryLock = AtomicBoolean(false)
-
-	@OptIn(ExperimentalAtomicApi::class)
-	private val exitLock = AtomicBoolean(false)
+	val contextOwnerReference = Any()
 
 	override val supportsControlCommand = false
 
@@ -88,12 +144,13 @@ class AndroidTerminals internal constructor(
 
 	@OptIn(ExperimentalAtomicApi::class)
 	override fun establishContext() {
-		val oldValue = entryLock.compareAndExchange(expectedValue = false, newValue = true)
-		if (!oldValue) {
+		val wasFalse = contextEntryLock.compareAndSet(expectedValue = false, newValue = true)
+		if (wasFalse) {
 			log.debug { "Activating session" }
 			androidTerminal.terminalOn()
+			contextOwner = contextOwnerReference
 			isEstablished = true
-			exitLock.store(true)
+			contextExitLock.store(true)
 		} else {
 			log.warn { "Session already active" }
 			throw SharingViolation("Session already active")
@@ -102,15 +159,18 @@ class AndroidTerminals internal constructor(
 
 	@OptIn(ExperimentalAtomicApi::class)
 	override fun releaseContext() {
-		val oldValue = exitLock.compareAndExchange(expectedValue = true, newValue = false)
-		if (oldValue) {
-			log.debug { "Deactivating session" }
-			androidTerminal.terminalOff()
-			isEstablished = false
-			// correct lock value
-			entryLock.store(false)
+		if (contextOwner === contextOwnerReference) {
+			val wasTrue = contextExitLock.compareAndSet(expectedValue = true, newValue = false)
+			if (wasTrue) {
+				log.debug { "Deactivating session" }
+				androidTerminal.terminalOff()
+				isEstablished = false
+				contextEntryLock.store(false)
+			} else {
+				log.warn { "No session to deactivate" }
+			}
 		} else {
-			log.warn { "No session to deactivate" }
+			log.warn { "Context is owned by other instance" }
 		}
 	}
 

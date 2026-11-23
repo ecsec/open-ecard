@@ -1,6 +1,7 @@
 package org.openecard.sc.pcsc
 
 import android.app.Activity
+import android.app.ComponentCaller
 import android.content.Intent
 import android.os.Bundle
 import android.view.Gravity
@@ -11,17 +12,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.withTimeout
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.openecard.sc.apdu.StatusWord
@@ -30,12 +26,10 @@ import org.openecard.sc.iface.SharingViolation
 import org.openecard.sc.iface.TerminalConnection
 import org.openecard.sc.iface.TerminalStateType
 import org.openecard.sc.iface.Terminals
-import org.openecard.sc.iface.withContext
 import org.openecard.sc.iface.withContextSuspend
 import org.openecard.sc.pcsc.AndroidTerminalFactory.Companion.terminalFactory
 import kotlin.test.BeforeTest
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -44,6 +38,33 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
 
 private val logger = KotlinLogging.logger { }
+
+enum class CHILDRESULT {
+	ESTABLISHED,
+	SHARING_VIOLATION,
+}
+
+class InvisibleEstablishingActivity : Activity() {
+	override fun onCreate(savedInstanceState: Bundle?) {
+		super.onCreate(savedInstanceState)
+	}
+
+	override fun onResume() {
+		super.onResume()
+		try {
+			val terminals = terminalFactory.load()
+			terminals.establishContext()
+			if (terminals.isEstablished) {
+				setResult(CHILDRESULT.ESTABLISHED.ordinal)
+			} else {
+				throw IllegalStateException("not established after establish")
+			}
+		} catch (_: SharingViolation) {
+			setResult(CHILDRESULT.SHARING_VIOLATION.ordinal)
+		}
+		finish()
+	}
+}
 
 class TestActivity : Activity() {
 	var textView: TextView? = null
@@ -75,11 +96,34 @@ class TestActivity : Activity() {
 		ignoreResumeByNewIntent = false
 	}
 
+	override fun onDestroy() {
+		super.onDestroy()
+	}
+
+	private val requestCode = 100
+	var childResult: CompletableDeferred<CHILDRESULT>? = null
+
+	fun launchChildActivityEstablishingContext() {
+		childResult = CompletableDeferred()
+		val intent = Intent(this, InvisibleEstablishingActivity::class.java)
+		startActivityForResult(intent, requestCode)
+	}
+
+	override fun onActivityResult(
+		requestCode: Int,
+		resultCode: Int,
+		data: Intent?,
+		caller: ComponentCaller,
+	) {
+		super.onActivityResult(requestCode, resultCode, data, caller)
+		childResult?.complete(CHILDRESULT.entries[resultCode])
+	}
+
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
 		this.textView =
 			TextView(this@TestActivity).apply {
-				text = "Running tests. - Nothing to do for you now - stay tuned."
+				text = "Activity running tests. - Nothing to do for you now - stay tuned."
 				textSize = 24f
 				gravity = Gravity.CENTER
 			}
@@ -176,6 +220,31 @@ class NfcTest {
 				var j: Job? = null
 				scenario.onActivity { activity ->
 					j = testJob(activity)
+				}
+				j?.join()
+			}
+		}
+	}
+
+	@Test
+	fun testSharingViolation() {
+		runBlocking(Dispatchers.IO) {
+			launchActivity<TestActivity>().use { scenario ->
+				var j: Job? = null
+				scenario.onActivity { activity ->
+					j =
+						launch {
+							val terminals = activity.terminalFactory.load()
+							terminals.establishContext()
+							assertTrue(terminals.isEstablished)
+
+							activity.launchChildActivityEstablishingContext()
+							assertEquals(CHILDRESULT.SHARING_VIOLATION, activity.childResult?.await())
+
+							terminals.releaseContext()
+							activity.launchChildActivityEstablishingContext()
+							assertEquals(CHILDRESULT.ESTABLISHED, activity.childResult?.await())
+						}
 				}
 				j?.join()
 			}

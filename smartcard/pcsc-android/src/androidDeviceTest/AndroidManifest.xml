@@ -10,5 +10,9 @@
 			<category android:name="android.intent.category.LAUNCHER" />
 		</intent-filter>
 		</activity>
+		<activity
+			android:name="org.openecard.sc.pcsc.InvisibleEstablishingActivity"
+			android:theme="@android:style/Theme.Translucent.NoTitleBar"
+			android:exported="false" />
 	</application>
 </manifest>

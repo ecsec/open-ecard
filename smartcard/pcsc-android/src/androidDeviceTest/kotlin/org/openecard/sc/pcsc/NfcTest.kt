@@ -9,23 +9,33 @@ import android.widget.TextView
 import androidx.test.core.app.launchActivity
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeout
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.openecard.sc.apdu.StatusWord
 import org.openecard.sc.apdu.command.Select
+import org.openecard.sc.iface.SharingViolation
 import org.openecard.sc.iface.TerminalConnection
 import org.openecard.sc.iface.TerminalStateType
 import org.openecard.sc.iface.Terminals
+import org.openecard.sc.iface.withContext
 import org.openecard.sc.iface.withContextSuspend
+import org.openecard.sc.pcsc.AndroidTerminalFactory.Companion.terminalFactory
 import kotlin.test.BeforeTest
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -36,7 +46,6 @@ import kotlin.time.DurationUnit
 private val logger = KotlinLogging.logger { }
 
 class TestActivity : Activity() {
-	var factory: AndroidTerminalFactory? = null
 	var textView: TextView? = null
 
 	/**
@@ -68,7 +77,6 @@ class TestActivity : Activity() {
 
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
-		factory = AndroidTerminalFactory.instance(this)
 		this.textView =
 			TextView(this@TestActivity).apply {
 				text = "Running tests. - Nothing to do for you now - stay tuned."
@@ -93,7 +101,7 @@ class TestActivity : Activity() {
 		super.onNewIntent(intent)
 		ignoreResumeByNewIntent = true
 		intent?.let {
-			factory?.tagIntentHandler(it)
+			terminalFactory.tagIntentHandler(it)
 		}
 	}
 }
@@ -107,10 +115,10 @@ class NfcTest {
 		runBlocking {
 			launchActivity<TestActivity>().use {
 				it.onActivity { activity ->
-					assert(activity.factory?.nfcAvailable == true) {
+					assert(activity.terminalFactory.nfcAvailable) {
 						"NFC not available"
 					}
-					assert(activity.factory?.nfcEnabled == true) {
+					assert(activity.terminalFactory.nfcEnabled) {
 						"NFC not enabled"
 					}
 				}
@@ -151,9 +159,9 @@ class NfcTest {
 			}
 
 		return launch {
-			activity.factory
-				?.load()
-				?.withContextSuspend { terminals ->
+			activity.terminalFactory
+				.load()
+				.withContextSuspend { terminals ->
 					val terminal = assertNotNull(terminals.getTerminal(""))
 					terminal.waitForCardPresent()
 					countDown.cancelAndJoin()
@@ -174,7 +182,6 @@ class NfcTest {
 		}
 	}
 
-	@OptIn(ExperimentalUnsignedTypes::class)
 	@Test
 	fun testConnect() {
 		runBackgroundTestJobWithActivity { activity ->
@@ -185,7 +192,6 @@ class NfcTest {
 		}
 	}
 
-	@OptIn(ExperimentalUnsignedTypes::class)
 	@Test
 	fun testTerminalState() {
 		runBackgroundTestJobWithActivity { activity ->
@@ -212,7 +218,6 @@ class NfcTest {
 		}
 	}
 
-	@OptIn(ExperimentalUnsignedTypes::class)
 	@Test
 	fun testTransceive() {
 		runBackgroundTestJobWithActivity { activity ->
@@ -229,7 +234,6 @@ class NfcTest {
 		}
 	}
 
-	@OptIn(ExperimentalUnsignedTypes::class)
 	@Test
 	fun testAtrFromHistoricalBytes() {
 		runBackgroundTestJobWithActivity { activity ->
@@ -242,13 +246,12 @@ class NfcTest {
 		}
 	}
 
-	@OptIn(ExperimentalUnsignedTypes::class)
 	@Test
 	fun toggle_terminal_without_discovering_to_see_if_dispatch_disabling_works_without_crash() {
 		runBackgroundTestJobWithActivity { activity ->
 			launch(Dispatchers.IO) {
 				var terminalsRef: Terminals? = null
-				activity.factory?.load()?.withContextSuspend { terminals ->
+				activity.terminalFactory.load().withContextSuspend { terminals ->
 					// dispatch is on through withContextSuspend
 					assertTrue { terminals.isEstablished }
 					terminalsRef = terminals
@@ -258,12 +261,11 @@ class NfcTest {
 		}
 	}
 
-	@OptIn(ExperimentalUnsignedTypes::class)
 	@Test
 	fun test_pause_and_resume_activity_before_connect() {
 		runBackgroundTestJobWithActivity { activity ->
 			launch(Dispatchers.IO) {
-				activity.factory?.load()?.withContextSuspend { terminals ->
+				activity.terminalFactory.load().withContextSuspend { terminals ->
 					val terminal = assertNotNull(terminals.getTerminal(""))
 					// dispatch is on through withContextSuspend
 					countDown(
@@ -287,12 +289,11 @@ class NfcTest {
 						countDown.cancelAndJoin()
 						assertTrue { terminal.connect().isCardConnected() }
 					}
-				} ?: fail("Could not establish context")
+				}
 			}
 		}
 	}
 
-	@OptIn(ExperimentalUnsignedTypes::class)
 	@Test
 	fun ensureDispatchNotSwitchOnInPausedState() {
 		runBackgroundTestJobWithActivity { activity ->
@@ -309,7 +310,7 @@ class NfcTest {
 						"Activity was not paused and resumed.",
 					)
 
-					activity.factory?.load()?.withContextSuspend { terminals ->
+					activity.terminalFactory.load().withContextSuspend { terminals ->
 						// dispatch is on through withContextSuspend
 
 						val countDown =

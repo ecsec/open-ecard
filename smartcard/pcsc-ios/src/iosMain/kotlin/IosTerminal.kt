@@ -189,8 +189,15 @@ class IosTerminal(
 		val oldValue = entryLock.compareAndExchange(expectedValue = false, newValue = true)
 		if (!oldValue) {
 			logger.debug { "Activating session" }
-			currentSession = IosNfcTagReaderSession(this).apply { activate() }
-			exitLock.store(true)
+			currentSession =
+				try {
+					val s = IosNfcTagReaderSession(this).apply { activate() }
+					exitLock.store(true)
+					s
+				} catch (e: Exception) {
+					entryLock.store(false)
+					throw e
+				}
 		} else {
 			logger.warn { "Session already active" }
 			throw SharingViolation("Session already active")
@@ -201,11 +208,20 @@ class IosTerminal(
 	fun deActivate() {
 		val oldValue = exitLock.compareAndExchange(expectedValue = true, newValue = false)
 		if (oldValue) {
-			val s = checkNotNull(currentSession)
 			logger.debug { "Deactivating session" }
-			s.setAlertMessage(IosNfcAlertMessages.nfcCompletionMessage)
-			s.deActivate()
+			val s = currentSession
 			currentSession = null
+			when (s) {
+				null -> {
+					// If user presses cancel on nfc-dialog the session is already gone.
+					logger.debug { "Session already gone. (User pressed cancel)" }
+				}
+
+				else -> {
+					s.setAlertMessage(IosNfcAlertMessages.nfcCompletionMessage)
+					s.deActivate()
+				}
+			}
 			// correct lock value
 			entryLock.store(false)
 		} else {

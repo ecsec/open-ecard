@@ -201,11 +201,20 @@ class IosTerminal(
 	fun deActivate() {
 		val oldValue = exitLock.compareAndExchange(expectedValue = true, newValue = false)
 		if (oldValue) {
-			val s = checkNotNull(currentSession)
 			logger.debug { "Deactivating session" }
-			s.setAlertMessage(IosNfcAlertMessages.nfcCompletionMessage)
-			s.deActivate()
+			val s = currentSession
 			currentSession = null
+			when (s) {
+				null -> {
+					// If user presses cancel on nfc-dialog the session is already gone.
+					logger.debug { "Session already gone. (User pressed cancel)" }
+				}
+
+				else -> {
+					s.setAlertMessage(IosNfcAlertMessages.nfcCompletionMessage)
+					s.deActivate()
+				}
+			}
 			// correct lock value
 			entryLock.store(false)
 		} else {

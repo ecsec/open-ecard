@@ -189,8 +189,15 @@ class IosTerminal(
 		val oldValue = entryLock.compareAndExchange(expectedValue = false, newValue = true)
 		if (!oldValue) {
 			logger.debug { "Activating session" }
-			currentSession = IosNfcTagReaderSession(this).apply { activate() }
-			exitLock.store(true)
+			currentSession =
+				try {
+					val s = IosNfcTagReaderSession(this).apply { activate() }
+					exitLock.store(true)
+					s
+				} catch (e: Exception) {
+					entryLock.store(false)
+					throw e
+				}
 		} else {
 			logger.warn { "Session already active" }
 			throw SharingViolation("Session already active")

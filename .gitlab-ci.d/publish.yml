@@ -1,8 +1,6 @@
 publish-to-github:
+  extends: .podman-java25
   stage: publish
-  image: public.docker.ecsec.de/ecsec/tools/podman-java25:1.5
-  tags:
-    - "podman"
   script:
     # Create Release
     - VERSION=${CI_COMMIT_TAG##"richclient-v"}
